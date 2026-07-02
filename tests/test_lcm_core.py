@@ -4019,6 +4019,55 @@ class TestIngestExternalization:
         replay._ingest_messages(messages)
         assert replay._store.get_session_count("ingest-session") == 2
 
+    def test_expand_externalized_ref_survives_session_carry_over_drift(self, tmp_path):
+        # Ticket #0098: a payload externalized under session A stays on disk with
+        # session A stamped in its metadata. When the host binding drifts across a
+        # compression boundary (interleaved cron/interactive sessions), the engine
+        # is bound to session B by the time the agent asks for the payload back.
+        # The payload must still resolve — the ref uniquely names the file.
+        import hermes_lcm.tools as lcm_tools
+
+        engine, output_dir = self._engine(tmp_path)
+        large_result = "DRIFT_ORPHAN_NEEDLE:" + ("x" * 5000)
+        messages = [
+            {
+                "role": "assistant",
+                "content": "Calling the tool",
+                "tool_calls": [
+                    {
+                        "id": "call_drift_big",
+                        "type": "function",
+                        "function": {"name": "dump", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_drift_big", "content": large_result},
+        ]
+        engine._ingest_messages(messages)
+
+        payload_files = list(output_dir.glob("*.json"))
+        assert len(payload_files) == 1
+        ref = payload_files[0].name
+        payload = json.loads(payload_files[0].read_text())
+        assert payload["session_id"] == "ingest-session"
+
+        # Simulate the boundary drift: a cron session took over the binding, so
+        # "current session" no longer matches the session stamped in the payload.
+        engine._session_id = "cron_deadbeefcafe_20260702_000000"
+
+        expanded = json.loads(
+            lcm_tools.lcm_expand({"externalized_ref": ref, "max_tokens": 20_000}, engine=engine)
+        )
+        assert "error" not in expanded, expanded.get("error")
+        assert expanded["content"] == large_result
+        assert expanded["session_id"] == "ingest-session"
+        assert expanded["from_current_session"] is False
+
+        described = json.loads(lcm_tools.lcm_describe({"externalized_ref": ref}, engine=engine))
+        assert "error" not in described, described.get("error")
+        assert described["content_preview"].startswith("DRIFT_ORPHAN_NEEDLE:")
+        assert described["from_current_session"] is False
+
     def test_restart_replay_matches_externalized_rows_when_knob_is_disabled(self, tmp_path):
         from hermes_lcm.engine import LCMEngine
 

@@ -19677,7 +19677,7 @@ class TestHandleExpandStoreId:
         assert "error" in result
         assert "current session" in result["error"].lower()
 
-    def test_store_id_cross_session_externalized_ref_surfaced_with_note(self, engine):
+    def test_store_id_cross_session_externalized_ref_surfaced_without_payload_file(self, engine):
         # Seed a foreign-session tool message that references an externalized
         # payload. The ref string follows the produced-placeholder shape so
         # extract_externalized_ref will pick it up.
@@ -19693,11 +19693,59 @@ class TestHandleExpandStoreId:
         assert result["source_type"] == "raw_message"
         assert result["from_current_session"] is False
         assert result["externalized_ref"] == "foreign_payload_ref.json"
-        # Cross-session payload metadata is intentionally omitted; an explanatory
-        # note is surfaced so callers don't treat the bare ref as expandable.
+        # The payload file does not exist, so no metadata is attached — matching
+        # the same-session behavior for dangling refs. Cross-session lookup is no
+        # longer refused (ticket #0098): the ref uniquely names the stored file.
         assert "externalized" not in result
-        assert "externalized_note" in result
-        assert "session-scoped" in result["externalized_note"].lower()
+        assert "externalized_note" not in result
+
+    def test_store_id_cross_session_externalized_payload_metadata_attached(self, tmp_path):
+        # Ticket #0098: a payload stamped with a drifted session id must remain
+        # reachable through store_id mode when the file exists on disk.
+        output_dir = tmp_path / "externalized"
+        config = LCMConfig(
+            database_path=str(tmp_path / "lcm.db"),
+            large_output_externalization_enabled=True,
+            large_output_externalization_threshold_chars=200,
+            large_output_externalization_path=str(output_dir),
+        )
+        engine = LCMEngine(config=config, hermes_home=str(tmp_path / "hermes"))
+        engine._session_id = "old-session"
+        large_result = "CROSS_SESSION_PAYLOAD_NEEDLE:" + ("x" * 5000)
+        messages = [
+            {
+                "role": "assistant",
+                "content": "Calling",
+                "tool_calls": [
+                    {"id": "call_cross", "function": {"name": "dump", "arguments": "{}"}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_cross", "content": large_result},
+        ]
+        engine._ingest_messages(messages)
+        stored = engine._store.get_session_messages("old-session")
+        assert stored[1]["content"].startswith("[Externalized tool output:")
+
+        # Binding drifts to a different session before the agent asks for the
+        # payload back.
+        engine._session_id = "cron_deadbeefcafe_20260702_000000"
+        result = json.loads(
+            engine.handle_tool_call("lcm_expand", {"store_id": stored[1]["store_id"]})
+        )
+        assert result["from_current_session"] is False
+        ref = result["externalized_ref"]
+        assert result["externalized"]["session_id"] == "old-session"
+        assert result["externalized"]["from_current_session"] is False
+        assert "externalized_note" not in result
+
+        expanded = json.loads(
+            engine.handle_tool_call(
+                "lcm_expand", {"externalized_ref": ref, "max_tokens": 20_000}
+            )
+        )
+        assert expanded["content"] == large_result
+        assert expanded["from_current_session"] is False
+        engine.shutdown()
 
     def test_grep_then_expand_round_trip_cross_session(self, engine):
         store_id = engine._store.append(
