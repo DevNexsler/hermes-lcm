@@ -85,16 +85,19 @@ def _get_session_node(engine: "LCMEngine", node_id: int):
 def _get_externalized_payload(
     engine: "LCMEngine",
     ref: str,
-    *,
-    allowed_session_ids: set[str] | None = None,
 ) -> dict[str, Any] | None:
     payload = load_externalized_payload(ref, config=engine._config, hermes_home=engine._hermes_home)
     if payload is None:
         return None
+    # Payload session stamps drift across compression carry-over boundaries
+    # (interleaved bindings re-stamp payloads onto a different session chain),
+    # so a session mismatch is provenance metadata, not grounds to refuse data
+    # that exists on disk. Refs uniquely name files in this host's storage dir,
+    # and store_id mode already serves raw content across sessions.
     payload_session_id = payload.get("session_id") or ""
-    allowed = allowed_session_ids or {engine.current_session_id}
-    if payload_session_id and payload_session_id not in allowed:
-        return None
+    payload["from_current_session"] = (
+        not payload_session_id or payload_session_id == engine.current_session_id
+    )
     return payload
 
 
@@ -398,11 +401,7 @@ def _expand_message_sources(
         ingest_refs = extract_ingest_externalized_refs(transcript_content)
         ref = ingest_refs[0] if ingest_refs else extract_externalized_ref(transcript_content)
         if ref:
-            ref_payload = _get_externalized_payload(
-                engine,
-                ref,
-                allowed_session_ids={engine.current_session_id, stored.get("session_id", "")},
-            )
+            ref_payload = _get_externalized_payload(engine, ref)
             if ref_payload is not None and ref_payload.get("kind") != "ingest_payload":
                 externalized = ref_payload
         if hydrate_externalized_content and externalized is not None:
@@ -1242,7 +1241,7 @@ def lcm_describe(args: Dict[str, Any], **kwargs) -> str:
     if externalized_ref:
         payload = _get_externalized_payload(engine, externalized_ref)
         if payload is None:
-            return json.dumps({"error": f"Externalized payload {externalized_ref} not found in current session"})
+            return json.dumps({"error": f"Externalized payload {externalized_ref} not found in large-output storage"})
         return json.dumps(
             {
                 "externalized_ref": externalized_ref,
@@ -1250,6 +1249,7 @@ def lcm_describe(args: Dict[str, Any], **kwargs) -> str:
                 "tool_call_id": payload.get("tool_call_id", ""),
                 "role": payload.get("role", ""),
                 "session_id": payload.get("session_id", ""),
+                "from_current_session": payload.get("from_current_session", True),
                 "field_path": payload.get("field_path", ""),
                 "content_chars": payload.get("content_chars", 0),
                 "content_bytes": payload.get("content_bytes", 0),
@@ -1303,13 +1303,15 @@ def lcm_expand(args: Dict[str, Any], **kwargs) -> str:
     """Expand a summary node, externalized payload, or raw message to its content.
 
     Mode selection (exactly one is required):
-    - ``externalized_ref``: open a stored externalized payload by ref filename (current session only)
+    - ``externalized_ref``: open a stored externalized payload by ref filename;
+      resolves across sessions (session stamps drift across compression
+      carry-over boundaries, but refs uniquely name stored files)
     - ``store_id``: fetch a single raw message by store_id; works across sessions
     - ``node_id``: expand a summary node to its source content (current session only)
 
-    Only ``store_id`` mode accepts an arbitrary cross-session target. ``node_id``
-    stays current-session scoped, but carried-over current-session nodes may
-    reference raw source rows that still belong to the previous session.
+    ``node_id`` stays current-session scoped, but carried-over current-session
+    nodes may reference raw source rows that still belong to the previous
+    session.
     """
     engine = _require_engine(kwargs)
     if engine is None:
@@ -1348,7 +1350,7 @@ def lcm_expand(args: Dict[str, Any], **kwargs) -> str:
     if externalized_ref:
         payload = _get_externalized_payload(engine, externalized_ref)
         if payload is None:
-            return json.dumps({"error": f"Externalized payload {externalized_ref} not found in current session"})
+            return json.dumps({"error": f"Externalized payload {externalized_ref} not found in large-output storage"})
         content = payload.get("content", "")
         sliced = _slice_content_for_response(content, max_tokens, content_offset)
         return json.dumps(
@@ -1359,6 +1361,7 @@ def lcm_expand(args: Dict[str, Any], **kwargs) -> str:
                 "tool_call_id": payload.get("tool_call_id", ""),
                 "role": payload.get("role", ""),
                 "session_id": payload.get("session_id", ""),
+                "from_current_session": payload.get("from_current_session", True),
                 "field_path": payload.get("field_path", ""),
                 "content_chars": payload.get("content_chars", len(content)),
                 "content_bytes": payload.get("content_bytes", 0),
@@ -1402,9 +1405,9 @@ def lcm_expand(args: Dict[str, Any], **kwargs) -> str:
         }
         # Surface externalized-payload metadata when the row references one. Content
         # is not hydrated by default, mirroring the existing _expand_message_sources
-        # default. Externalized lookup remains session-scoped (per the existing
-        # _get_externalized_payload contract); cross-session rows surface only the
-        # ref string, with a hint pointing at the same-session expansion path.
+        # default. Lookup follows the ref itself rather than the row's session:
+        # session stamps drift across compression carry-over boundaries, but refs
+        # uniquely name files in this host's storage dir.
         ref_values = [transcript_content]
         if stored.get("tool_calls"):
             try:
@@ -1424,23 +1427,17 @@ def lcm_expand(args: Dict[str, Any], **kwargs) -> str:
         if refs:
             result["externalized_refs"] = refs
             result["externalized_ref"] = refs[0]
-            if bool(engine_session_id) and stored_session_id == engine_session_id:
-                payload_summaries = []
-                for ref in refs:
-                    payload = _get_externalized_payload(engine, ref)
-                    if payload is None:
-                        continue
-                    payload_summary = dict(payload)
-                    payload_summary.pop("content", None)
-                    payload_summaries.append(payload_summary)
-                if payload_summaries:
-                    result["externalized_payloads"] = payload_summaries
-                    result["externalized"] = payload_summaries[0]
-            else:
-                result["externalized_note"] = (
-                    "Externalized payload metadata is session-scoped; "
-                    "cross-session ref is surfaced for traceability only and cannot be expanded in this version."
-                )
+            payload_summaries = []
+            for ref in refs:
+                payload = _get_externalized_payload(engine, ref)
+                if payload is None:
+                    continue
+                payload_summary = dict(payload)
+                payload_summary.pop("content", None)
+                payload_summaries.append(payload_summary)
+            if payload_summaries:
+                result["externalized_payloads"] = payload_summaries
+                result["externalized"] = payload_summaries[0]
         return json.dumps(result)
 
     node_id = raw_node_id_arg
